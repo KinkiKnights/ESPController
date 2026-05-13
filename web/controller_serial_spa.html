@@ -24,6 +24,29 @@
       background: var(--bg);
       color: var(--text);
       line-height: 1.5;
+      transition: background-color 0.35s ease;
+    }
+    body.estop-mode {
+      animation: estopBgPulse 0.9s ease-in-out infinite alternate;
+    }
+    @keyframes estopBgPulse {
+      from { background-color: #2a1508; }
+      to { background-color: #d2691e; }
+    }
+    .estop-banner {
+      display: none;
+      margin: 0 0 1rem;
+      padding: 0.65rem 0.9rem;
+      border-radius: 8px;
+      font-size: 0.875rem;
+      font-weight: 600;
+      color: #1a0d06;
+      background: linear-gradient(90deg, #ffb347, #ff8c00);
+      border: 1px solid rgba(0, 0, 0, 0.2);
+      box-shadow: 0 0 12px rgba(255, 140, 0, 0.45);
+    }
+    body.estop-mode .estop-banner {
+      display: block;
     }
     #app {
       max-width: 1280px;
@@ -259,9 +282,13 @@
 <body>
   <div id="app">
     <h1 class="page-title">コントローラ ESP — シリアルターミナル</h1>
-    <p class="sub">Web Serial API で XIAO ESP32-C3（controller_esp）と <strong>115200 bps</strong> 固定で通信。ゲームパッドは Gamepad API。バイナリ 9 バイトフレームは <code>docs/WebESPシリアルフォーマット.md</code> を参照。左の一覧は <code>[BEACON]</code> から構築します。</p>
+    <p class="sub">送信用ESPを接続し、「ポートを選択して接続」を押してください。</p>
 
     <div class="warn-banner" id="compatWarn" hidden></div>
+    <div class="estop-banner" id="estopBanner" role="alert">
+      非常停止モード 
+      <strong>Space</strong> を <strong>3 秒間</strong>押し続けると解除します（テキスト入力中は無効）。
+    </div>
 
     <div class="layout">
       <aside class="col-narrow">
@@ -287,7 +314,7 @@
         </section>
 
         <section class="panel gamepad-panel">
-          <h2 style="font-size: 0.95rem; margin: 0 0 0.35rem;">ゲームパッド</h2>
+          <h2 style="font-size: 0.95rem; margin: 0 0 0.35rem;">ゲームパッド選択</h2>
           <p class="hint" style="margin-top: 0">
             使用するコントローラを選択
           </p>
@@ -304,19 +331,15 @@
           <h2 style="font-size: 0.95rem; margin: 0 0 0.6rem;">送信</h2>
           <p class="hint" style="margin-top: 0">左の接続先一覧で送信先を選ぶと <code>#BRIDGE_SET_PEER:</code> が送られます。</p>
 
+          <div class="mini-head">コントローラ情報（種別 0x01）</div>
+          <div id="gpPreview" class="gp-preview" aria-label="選択スロットの入力状態"></div>
+
           <div class="mini-head">コマンド文字列（8 バイト・種別 0x02）</div>
           <input type="text" id="cmd8" maxlength="8" placeholder="8文字以内" spellcheck="false" disabled />
           <div class="row" style="margin-top: 0.5rem;">
             <button type="button" id="btnSendCmd" disabled>コマンドフレーム送信</button>
           </div>
 
-          <div class="mini-head">コントローラ入力プレビュー</div>
-          <div id="gpPreview" class="gp-preview" aria-label="選択スロットの入力状態"></div>
-
-          <div class="mini-head">コントローラ情報（種別 0x01）</div>
-          <p class="hint" style="margin-top: 0">
-            シリアル接続中は <strong>100 ms</strong> 周期で自動送信します（送信先を一覧で選択したあと）。左で <strong>OFF</strong> を選ぶと 0x01 は送りません。
-          </p>
         </section>
 
         <section class="panel">
@@ -394,6 +417,47 @@
       let gamepadUiTimer = 0;
       let gpStreamBusy = false;
 
+      /** 非常停止: Esc で ON、Space 3 秒長押しで OFF。MCU 向け meta の bit7 は通常=1 / 非常停止=0 */
+      let emergencyStop = false;
+      /** 0x01 送信が完了するたびに +1、127 の次は 0（下位 7 ビット用） */
+      const CONTROLLER_TS_MOD = 128;
+      let txTick = 0;
+      let spaceIsDown = false;
+      let spaceDownSince = 0;
+      let spaceHoldTimer = 0;
+
+      function isEditableTarget(el) {
+        if (!el || !(el instanceof Element)) return false;
+        const t = el.tagName;
+        if (t === "INPUT" || t === "TEXTAREA" || t === "SELECT") return true;
+        return el.isContentEditable;
+      }
+
+      function clearSpaceHoldMonitor() {
+        if (spaceHoldTimer) {
+          clearInterval(spaceHoldTimer);
+          spaceHoldTimer = 0;
+        }
+        spaceIsDown = false;
+        spaceDownSince = 0;
+      }
+
+      function tryReleaseEstopBySpaceHold() {
+        if (!emergencyStop || !spaceIsDown) return;
+        if (performance.now() - spaceDownSince < 3000) return;
+        emergencyStop = false;
+        document.body.classList.remove("estop-mode");
+        clearSpaceHoldMonitor();
+        updateGpPreview();
+      }
+
+      function startSpaceHoldMonitor() {
+        if (spaceHoldTimer) return;
+        spaceHoldTimer = window.setInterval(() => {
+          tryReleaseEstopBySpaceHold();
+        }, 50);
+      }
+
       function normalizeMac(mac) {
         return mac.trim().toUpperCase();
       }
@@ -411,9 +475,19 @@
         return Math.max(0, Math.min(255, n));
       }
 
-      function packGamepad8(gp) {
-        const out = new Uint8Array(8);
-        if (!gp) return out;
+      /**
+       * ゲームパッド由来 7 バイト。非常停止中は中立（ボタンなし・軸中心・トリガー 0）。
+       * バイト 6: 左/右トリガー各 4 ビット（0〜255 を 16 段階に量子化）。
+       */
+      function packGamepad7(gp) {
+        const out = new Uint8Array(7);
+        if (emergencyStop || !gp) {
+          out[2] = 128;
+          out[3] = 128;
+          out[4] = 128;
+          out[5] = 128;
+          return out;
+        }
         const bt = gp.buttons || [];
         let b0 = 0;
         let b1 = 0;
@@ -432,8 +506,33 @@
         out[5] = scaleAxis(ax[3]);
         const lt = bt[6] && typeof bt[6].value === "number" ? bt[6].value : 0;
         const rt = bt[7] && typeof bt[7].value === "number" ? bt[7].value : 0;
-        out[6] = Math.max(0, Math.min(255, Math.round(lt * 255)));
-        out[7] = Math.max(0, Math.min(255, Math.round(rt * 255)));
+        const lu = Math.max(0, Math.min(255, Math.round(lt * 255)));
+        const ru = Math.max(0, Math.min(255, Math.round(rt * 255)));
+        out[6] = ((lu >> 4) << 4) | (ru >> 4);
+        return out;
+      }
+
+      /** メタ 1 バイト: 下位 7 ビット = ts（0〜127 循環）、bit7 = 1 通常 / 0 非常停止 */
+      function metaTimestampByte(ts7) {
+        const hi = emergencyStop ? 0 : 0x80;
+        return hi | (ts7 % CONTROLLER_TS_MOD);
+      }
+
+      /** プレビュー用（txTick は送信完了時のみ +1） */
+      function packControllerPayload8Preview(gp) {
+        const out = new Uint8Array(8);
+        const ts = txTick % CONTROLLER_TS_MOD;
+        out[0] = metaTimestampByte(ts);
+        out.set(packGamepad7(gp), 1);
+        return out;
+      }
+
+      /** ts7 をメタに埋めた 8 バイト（txTick は変更しない） */
+      function buildControllerPayload8(gp, ts7) {
+        const out = new Uint8Array(8);
+        const ts = ts7 % CONTROLLER_TS_MOD;
+        out[0] = metaTimestampByte(ts);
+        out.set(packGamepad7(gp), 1);
         return out;
       }
 
@@ -469,10 +568,12 @@
         const gp = navigator.getGamepads ? navigator.getGamepads()[idx] : null;
         if (!gp) {
           const z = [0, 0, 0, 0];
+          const pack = packControllerPayload8Preview(null);
+          const bytes = Array.from(pack);
           gpPreview.innerHTML =
             `<p class="gp-line">axes[${z.join(", ")}]</p>` +
             `<p class="gp-line">button[${Array(16).fill(0).join(", ")}]</p>` +
-            `<p class="gp-line">sendByte [${Array(8).fill(0).join(", ")}]</p>` +
+            `<p class="gp-line">sendByte [${bytes.join(", ")}]</p>` +
             '<p class="gp-line gp-muted">未接続</p>';
           return;
         }
@@ -486,12 +587,12 @@
         for (let i = 0; i < 16; i++) {
           btnArr.push(bt[i] && bt[i].pressed ? 1 : 0);
         }
-        const pack = packGamepad8(gp);
+        const pack = packControllerPayload8Preview(gp);
         const bytes = Array.from(pack);
         gpPreview.innerHTML =
           `<p class="gp-line">axes[${ax4.join(", ")}]</p>` +
           `<p class="gp-line">button[${btnArr.join(", ")}]</p>` +
-          `<p class="gp-line">sendByte [${bytes.join(", ")}]</p>`;
+          `<p class="gp-line">sendByte [${bytes.join(", ")}]（先頭1=TS7+正常bit、残り7=入力）</p>`;
       }
 
       function refreshGamepadPanel() {
@@ -560,7 +661,9 @@
         if (!gp) return;
         gpStreamBusy = true;
         try {
-          await sendFrame9(HDR_CONTROLLER, packGamepad8(gp));
+          const ts = txTick % CONTROLLER_TS_MOD;
+          await sendFrame9(HDR_CONTROLLER, buildControllerPayload8(gp, ts));
+          txTick = (txTick + 1) % CONTROLLER_TS_MOD;
         } finally {
           gpStreamBusy = false;
         }
@@ -581,6 +684,10 @@
         btnSendCmd.disabled = !connected;
         if (!connected) {
           stopGpStream();
+          emergencyStop = false;
+          txTick = 0;
+          document.body.classList.remove("estop-mode");
+          clearSpaceHoldMonitor();
         } else {
           startGpStream();
         }
@@ -810,6 +917,44 @@
       window.addEventListener("gamepaddisconnected", refreshGamepadPanel);
       gamepadUiTimer = window.setInterval(refreshGamepadPanel, 150);
       refreshGamepadPanel();
+
+      window.addEventListener(
+        "keydown",
+        (e) => {
+          if (e.code === "Escape" && !e.repeat) {
+            if (!emergencyStop) {
+              emergencyStop = true;
+              document.body.classList.add("estop-mode");
+              clearSpaceHoldMonitor();
+              updateGpPreview();
+            }
+            return;
+          }
+          if (e.code !== "Space" || !emergencyStop) return;
+          if (isEditableTarget(e.target)) return;
+          e.preventDefault();
+          if (!spaceIsDown) {
+            spaceIsDown = true;
+            spaceDownSince = performance.now();
+            startSpaceHoldMonitor();
+          }
+        },
+        true
+      );
+
+      window.addEventListener(
+        "keyup",
+        (e) => {
+          if (e.code !== "Space") return;
+          if (isEditableTarget(e.target)) return;
+          clearSpaceHoldMonitor();
+        },
+        true
+      );
+
+      window.addEventListener("blur", () => {
+        clearSpaceHoldMonitor();
+      });
 
       window.addEventListener("beforeunload", () => {
         readLoopAbort = true;
