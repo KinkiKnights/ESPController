@@ -19,6 +19,7 @@
 #include <cstring>
 
 #include <esp_now.h>
+#include <esp_wifi.h>
 #include <WiFi.h>
 
 #if __has_include("esp_rom_sys.h")
@@ -44,7 +45,7 @@ static void agentLog(const char *hypothesisId, const char *location, const char 
 uint8_t ROBOT_MAC[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF};
 
 #define PC_BAUD         115200   // PCとのUART速度
-#define ESPNOW_CHANNEL  1        // ESP-NOWチャンネル (両側で一致させる)
+#define ESPNOW_CHANNEL  12       // ESP-NOW / WiFi チャンネル (ロボット側と同一にすること)
 #define MAX_DATA_LEN    240      // ESP-NOW最大250バイト - ヘッダ分
 #define INTER_PKT_GAP_MS 5      // バイト間隔がこの時間を超えたらパケット送信
 // ==========================
@@ -257,10 +258,14 @@ void setup() {
 
     WiFi.mode(WIFI_STA);
     WiFi.disconnect();
+    if (esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE) != ESP_OK) {
+        Serial.println("[WARN] esp_wifi_set_channel failed (ESP-NOW は想定チャンネルとずれる可能性)");
+    }
 
     Serial.println("=== ESP-NOW Controller ===");
     Serial.print("  My MAC   : ");
     Serial.println(WiFi.macAddress());
+    Serial.printf("  Channel  : %u (ESP-NOW)\r\n", (unsigned)ESPNOW_CHANNEL);
     Serial.print("  Robot MAC: ");
     for (int i = 0; i < 6; i++) {
         if (i) Serial.print(":");

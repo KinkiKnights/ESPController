@@ -19,6 +19,7 @@
 #include <cstring>
 
 #include <esp_now.h>
+#include <esp_wifi.h>
 #include <WiFi.h>
 
 #include <robot_device_number.h>
@@ -32,7 +33,7 @@
 #define LED_TX          6
 #define CONFIG_PIN      3
 
-#define ESPNOW_CHANNEL  1
+#define ESPNOW_CHANNEL  12
 #define MAX_CMD_DATA    240
 #define INTER_PKT_GAP_MS 5
 #define LED_ON_MS       80
@@ -145,10 +146,14 @@ void setup() {
     // WiFiチップの初期化。MACアドレスの取得
     WiFi.mode(WIFI_STA);
     WiFi.disconnect();
+    if (esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE) != ESP_OK) {
+        Serial.println("[WARN] esp_wifi_set_channel failed");
+    }
     WiFi.macAddress(beaconMacCopy);
     Serial.println("=== ESP-NOW Robot (RX only + beacon) ===");   
     Serial.print("[Robot] My MAC: ");
     Serial.println(WiFi.macAddress());
+    Serial.printf("  ESP-NOW channel: %u\n", (unsigned)ESPNOW_CHANNEL);
     Serial.printf("  Device: %s\n", ROBOT_DEVICE_NAME);
 
     // ESP-NOWの初期化
